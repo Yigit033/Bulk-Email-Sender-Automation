@@ -159,7 +159,7 @@ def _render_body(text: str) -> tuple[str, str, str]:
             if list_kind and list_kind != kind:
                 flush_list()
             list_kind = kind
-            items.append(("", bullet.group(1)) if bullet else (numbered.group(1).zfill(2), numbered.group(2)))
+            items.append(("", bullet.group(1)) if bullet else (numbered.group(1).zfill(2), numbered.group(2)) if numbered else ("", ""))
         else:
             flush_list()
             paragraph.append(stripped)
@@ -374,6 +374,8 @@ async def upload_excel(file: UploadFile = File(...)):
         
         # Get the first sheet
         sheet = workbook.active
+        if sheet is None:
+            raise HTTPException(status_code=400, detail="Excel dosyasında çalışma sayfası yok")
         
         # Extract emails from first column, skipping empty cells
         emails = []

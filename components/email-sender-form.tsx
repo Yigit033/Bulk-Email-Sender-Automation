@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -32,6 +32,65 @@ export function EmailSenderForm() {
   const [error, setError] = useState("");
   const [uploading, setUploading] = useState(false);
   const [duplicateInfo, setDuplicateInfo] = useState<string>("");
+  const [excelRows, setExcelRows] = useState<string[][]>([]);
+  const [emailColumn, setEmailColumn] = useState(0);
+  const [nameColumn, setNameColumn] = useState(1);
+  const [skipHeader, setSkipHeader] = useState(false);
+  const [buttonText, setButtonText] = useState("Google Play'de inceleyin");
+  const [buttonUrl, setButtonUrl] = useState("https://play.google.com/store/apps/details?id=com.yigit033.matematikmacarasi");
+  const [previewHtml, setPreviewHtml] = useState("");
+  const [previewError, setPreviewError] = useState("");
+  const [mode, setMode] = useState<"text" | "html">("text");
+  const [htmlTemplate, setHtmlTemplate] = useState("");
+  const isHtml = mode === "html";
+
+  const firstRecipient = recipients.split("\n").find(line => line.trim()) || "";
+  const previewName = firstRecipient.split(";").slice(1).join(";").trim() || "[isim]";
+  const previewSubject = subject.replaceAll("{{isim}}", previewName);
+  const previewBody = body.replaceAll("{{isim}}", previewName);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/preview-email`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(isHtml
+            ? { subject: previewSubject, html_template: htmlTemplate || "<p style=\"font-family:Arial;color:#888\">HTML şablonunuzu yapıştırın veya yükleyin.</p>", name: previewName }
+            : { subject: previewSubject, body: previewBody, button_text: buttonText, button_url: buttonUrl.trim() || null }),
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(isHtml ? "Önizleme oluşturulamadı." : "Buton metnini ve http veya https ile başlayan bağlantıyı kontrol edin.");
+        const data = await response.json();
+        setPreviewHtml(data.html);
+        setPreviewError("");
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setPreviewHtml("");
+        setPreviewError(err instanceof TypeError ? "Önizleme için arka uca bağlanılamadı." : err instanceof Error ? err.message : "Önizleme oluşturulamadı.");
+      }
+    }, 300);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [previewSubject, previewBody, buttonText, buttonUrl, isHtml, htmlTemplate, previewName]);
+
+  const handleHtmlFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const text = await file.text();
+    setHtmlTemplate(text);
+    // Use the template's <title> as the subject when none was entered yet.
+    const title = new DOMParser().parseFromString(text, "text/html").title.trim();
+    if (title && !subject.trim()) setSubject(title);
+  };
+
+  const applyColumns = (rows: string[][], emailCol: number, nameCol: number, skip: boolean) => {
+    setRecipients(rows.slice(skip ? 1 : 0)
+      .filter(row => row[emailCol]?.trim())
+      .map(row => `${row[emailCol]?.trim() || ""}; ${row[nameCol]?.trim() || ""}`)
+      .join("\n"));
+  };
 
   const validateEmail = (email: string) => {
     return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
@@ -40,9 +99,11 @@ export function EmailSenderForm() {
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    // Allow selecting the same file again after a failed upload.
+    e.target.value = "";
 
-    if (!file.name.endsWith('.xlsx') && !file.name.endsWith('.xls')) {
-      setError("Please upload an Excel file (.xlsx or .xls)");
+    if (!file.name.toLowerCase().endsWith('.xlsx')) {
+      setError("Lütfen .xlsx biçiminde bir Excel dosyası yükleyin");
       return;
     }
 
@@ -64,12 +125,13 @@ export function EmailSenderForm() {
       }
 
       const data = await response.json();
-      const emailList = data.emails.join('\n');
-      setRecipients(emailList);
+      const rows: string[][] = data.rows;
+      setExcelRows(rows);
+      applyColumns(rows, emailColumn, nameColumn, skipHeader);
       setError(""); // Clear any previous errors
       
     } catch (err) {
-      setError(err instanceof Error ? err.message : "An error occurred");
+      setError(err instanceof TypeError ? `Sunucuya bağlanılamadı (${API_BASE_URL}). Arka ucun çalıştığını kontrol edin.` : err instanceof Error ? err.message : "An error occurred");
     } finally {
       setUploading(false);
     }
@@ -84,20 +146,28 @@ export function EmailSenderForm() {
     // Get unique emails (case-insensitive)
     const recipientList = recipients
       .split("\n")
-      .map((email) => email.trim())
-      .filter((email) => email.length > 0);
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const [email, ...name] = line.split(";");
+        return { email: email.trim().toLowerCase(), name: name.join(";").trim() };
+      });
     
     // Remove duplicates (case-insensitive comparison)
-    const uniqueRecipients = Array.from(
-      new Set(recipientList.map(email => email.toLowerCase()))
-    );
+    const uniqueRecipients = Array.from(new Map(recipientList.map(recipient => [recipient.email, recipient])).values());
+
+    if (new Set(recipientList.map(r => r.email)).size !== recipientList.length &&
+        recipientList.some(r => recipientList.some(other => other.email === r.email && other.name !== r.name))) {
+      setError("Aynı e-posta adresi için farklı isimler var. Lütfen alıcı listesini düzeltin.");
+      return;
+    }
 
     if (uniqueRecipients.length === 0) {
       setError("Please enter at least one recipient email address");
       return;
     }
 
-    const invalidEmails = uniqueRecipients.filter((email) => !validateEmail(email));
+    const invalidEmails = uniqueRecipients.map(r => r.email).filter((email) => !validateEmail(email));
     if (invalidEmails.length > 0) {
       setError(`Invalid email addresses: ${invalidEmails.join(", ")}`);
       return;
@@ -116,8 +186,27 @@ export function EmailSenderForm() {
       return;
     }
 
-    if (!body.trim()) {
-      setError("Please enter a message");
+    if (isHtml ? !htmlTemplate.trim() : !body.trim()) {
+      setError(isHtml ? "Lütfen bir HTML şablon yapıştırın veya yükleyin" : "Please enter a message");
+      return;
+    }
+
+    if (!isHtml && Boolean(buttonText.trim()) !== Boolean(buttonUrl.trim())) {
+      setError("Buton metnini ve bağlantısını birlikte girin veya ikisini de boş bırakın.");
+      return;
+    }
+    if (!isHtml && buttonUrl.trim()) {
+      try {
+        const url = new URL(buttonUrl);
+        if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error();
+      } catch {
+        setError("Geçerli bir http veya https buton bağlantısı girin.");
+        return;
+      }
+    }
+
+    if ((subject.includes("{{isim}}") || (isHtml ? htmlTemplate : body).includes("{{isim}}")) && uniqueRecipients.some(r => !r.name)) {
+      setError("{{isim}} kullanmak için her e-posta adresinin yanına noktalı virgülle ayrılmış bir isim girin.");
       return;
     }
 
@@ -131,7 +220,10 @@ export function EmailSenderForm() {
         },
         body: JSON.stringify({
           subject,
-          body,
+          body: isHtml ? "" : body,
+          button_text: isHtml ? "" : buttonText.trim(),
+          button_url: isHtml ? null : buttonUrl.trim() || null,
+          html_template: isHtml ? htmlTemplate : "",
           recipients: uniqueRecipients,
         }),
       });
@@ -148,9 +240,10 @@ export function EmailSenderForm() {
         setSubject("");
         setBody("");
         setRecipients("");
+        setExcelRows([]);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "An error occurred");
+      setError(err instanceof TypeError ? `Sunucu bağlantısı kesildi (${API_BASE_URL}). Bazı e-postalar gönderilmiş olabilir; tekrar denemeden önce Resend sonuçlarını kontrol edin.` : err instanceof Error ? err.message : "An error occurred");
     } finally {
       setLoading(false);
     }
@@ -182,18 +275,69 @@ export function EmailSenderForm() {
               />
             </div>
 
+            <div className="inline-flex rounded-lg border p-1" role="tablist" aria-label="İçerik türü">
+              {([["text", "Metin (hazır şablon)"], ["html", "Kendi HTML şablonum"]] as const).map(([value, label]) => (
+                <button key={value} type="button" role="tab" aria-selected={mode === value} disabled={loading}
+                  onClick={() => setMode(value)}
+                  className={`rounded-md px-3 py-1.5 text-sm transition-colors ${mode === value ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}>
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {isHtml ? (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Label htmlFor="html-template">HTML şablon</Label>
+                <Input type="file" accept=".html,.htm,text/html" onChange={handleHtmlFile} disabled={loading} className="hidden" id="html-upload" />
+                <Label htmlFor="html-upload" className="flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-sm hover:bg-gray-50">
+                  <Upload className="h-4 w-4" /> .html dosyası yükle
+                </Label>
+              </div>
+              <Textarea
+                id="html-template"
+                placeholder={"<!doctype html>\n<html>...\n  Sayın {{isim}},\n...</html>"}
+                value={htmlTemplate}
+                onChange={(e) => setHtmlTemplate(e.target.value)}
+                disabled={loading}
+                rows={12}
+                className="resize-y font-mono text-xs"
+                spellCheck={false}
+              />
+              <p className="text-sm text-muted-foreground">Şablon olduğu gibi gönderilir; yalnızca {"{{isim}}"} her alıcının adıyla doldurulur. Düz metin sürümü otomatik oluşturulur. Dosyadaki {"<title>"}, konu boşsa konuya yazılır.</p>
+            </div>
+            ) : (<>
             <div className="space-y-2">
               <Label htmlFor="body">Message</Label>
               <Textarea
                 id="body"
-                placeholder="Enter your message (HTML supported)"
+                placeholder={"Sayın {{isim}} Yetkilileri,\n\nİlk paragrafınız...\n\n- Öne çıkan özellik\n- Bir başka özellik\n\nSaygılarımızla,\nAdınız Soyadınız\nUnvanınız · Ayware Technologies"}
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
                 disabled={loading}
-                rows={8}
-                className="resize-none"
+                rows={12}
+                className="resize-y"
               />
+              <p className="text-sm text-muted-foreground">Kişiselleştirmek için konu veya mesajda {"{{isim}}"} kullanın. Konu, e-postada büyük başlık olarak görünür.</p>
+              <ul className="grid gap-x-4 gap-y-1 text-xs text-muted-foreground sm:grid-cols-2">
+                <li><span className="font-mono">Sayın …,</span> ilk satır → zarif selamlama</li>
+                <li>Boş satır → yeni paragraf</li>
+                <li><span className="font-mono">- madde</span> veya <span className="font-mono">1. madde</span> → şık liste</li>
+                <li><span className="font-mono">**kalın**</span> → vurgu, <span className="font-mono"># Başlık</span> → ara başlık</li>
+                <li><span className="font-mono">Saygılarımızla,</span> sonrası → imza bloğu</li>
+                <li>https:// bağlantıları otomatik linklenir</li>
+              </ul>
             </div>
+
+            <div className="space-y-3 rounded-lg border p-4">
+              <div>
+                <Label htmlFor="button-text">Bağlantı düğmesi</Label>
+                <p className="mt-1 text-sm text-muted-foreground">İsteğe bağlıdır; düğmeyi kaldırmak için iki alanı da boş bırakın.</p>
+              </div>
+              <Input id="button-text" aria-label="Düğme metni" placeholder="Düğme metni" value={buttonText} onChange={e => setButtonText(e.target.value)} disabled={loading} />
+              <Input id="button-url" aria-label="Düğme bağlantısı" type="url" placeholder="https://..." value={buttonUrl} onChange={e => setButtonUrl(e.target.value)} disabled={loading} />
+            </div>
+            </>)}
 
             <div className="space-y-2">
               <Label htmlFor="recipients">Recipients</Label>
@@ -201,7 +345,7 @@ export function EmailSenderForm() {
                 <div className="flex items-center gap-2">
                   <Textarea
                     id="recipients"
-                    placeholder="Enter email addresses (one per line) or upload Excel file"
+                    placeholder={"okul@example.com; Okyanus Okulları\niletisim@example.com; Örnek Okulu"}
                     value={recipients}
                     onChange={(e) => setRecipients(e.target.value)}
                     disabled={loading || uploading}
@@ -212,7 +356,7 @@ export function EmailSenderForm() {
                 <div className="flex items-center gap-2">
                   <Input
                     type="file"
-                    accept=".xlsx,.xls"
+                    accept=".xlsx"
                     onChange={handleFileUpload}
                     disabled={loading || uploading}
                     className="hidden"
@@ -241,9 +385,37 @@ export function EmailSenderForm() {
                   )}
                 </div>
                 <p className="text-sm text-muted-foreground">
-                  Enter email addresses (one per line) or upload an Excel file with emails in the first column
+                  Her satıra e-posta; isim yazın veya .xlsx dosyası yükleyin. İsim kullanmadan yalnızca e-posta da girebilirsiniz.
                 </p>
+                {excelRows.length > 0 && (
+                  <div className="space-y-2 rounded-md border p-3 text-sm">
+                    <p>Excel sütunlarını seçin (ilk çalışma sayfası):</p>
+                    <label className="block">E-posta sütunu: {" "}
+                      <select value={emailColumn} onChange={e => { const col = Number(e.target.value); setEmailColumn(col); applyColumns(excelRows, col, nameColumn, skipHeader); }}>
+                        {Array.from({ length: Math.max(...excelRows.map(row => row.length)) }, (_, i) => <option key={i} value={i}>Sütun {i + 1}</option>)}
+                      </select>
+                    </label>
+                    <label className="block">İsim sütunu: {" "}
+                      <select value={nameColumn} onChange={e => { const col = Number(e.target.value); setNameColumn(col); applyColumns(excelRows, emailColumn, col, skipHeader); }}>
+                        {Array.from({ length: Math.max(2, ...excelRows.map(row => row.length)) }, (_, i) => <option key={i} value={i}>Sütun {i + 1}</option>)}
+                      </select>
+                    </label>
+                    <label className="block"><input type="checkbox" checked={skipHeader} onChange={e => { setSkipHeader(e.target.checked); applyColumns(excelRows, emailColumn, nameColumn, e.target.checked); }} /> İlk satır başlık</label>
+                    <p>Sütun seçimi alıcı listesini yeniden oluşturur. Göndermeden önce listeyi kontrol edin.</p>
+                  </div>
+                )}
               </div>
+            </div>
+
+            <div className="space-y-3 rounded-lg border p-4">
+              <div>
+                <p className="font-medium">E-posta önizlemesi</p>
+                <p className="mt-1 text-sm text-muted-foreground">{firstRecipient ? "İlk alıcının ismi kullanılıyor." : "Alıcı eklediğinizde ilk alıcının ismi gösterilir."} Görünüm e-posta uygulamasına göre değişebilir.</p>
+              </div>
+              <div className="text-sm"><span className="text-muted-foreground">Konu: </span>{previewSubject || "Konu henüz girilmedi"}</div>
+              {previewError ? <p className="text-sm text-destructive" role="alert">{previewError}</p> : previewHtml ? (
+                <iframe title="E-posta önizlemesi" sandbox="" srcDoc={previewHtml} className="h-[820px] w-full rounded-md border bg-white" />
+              ) : <p className="text-sm text-muted-foreground">Önizleme hazırlanıyor...</p>}
             </div>
 
             {error && (

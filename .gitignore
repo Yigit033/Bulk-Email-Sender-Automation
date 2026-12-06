@@ -42,3 +42,9 @@ __pycache__/
 
 # backend env
 backend/.env
+
+# excel & editor
+*.xlsx
+*.xls
+~$*
+.vscode/
